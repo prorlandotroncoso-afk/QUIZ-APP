@@ -23,7 +23,7 @@ client = Groq(api_key=api_key)
 # =========================
 # ⚙️ CONFIGURACIÓN
 # =========================
-MODEL_NAME = "qwen/qwen3.6-27b"
+MODEL_NAME = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 
 GOOGLE_SCRIPT_URL = os.environ.get(
     "GOOGLE_SCRIPT_URL",
@@ -523,7 +523,8 @@ Material:
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.1,
                     max_tokens=1800,
-                    reasoning_effort="none"
+                    reasoning_effort="none",
+                    response_format={"type": "json_object"}
                 )
             except Exception as e:
                 error_content = f"""
