@@ -1,4 +1,4 @@
-from flask import Flask, request
+from flask import Flask, request, send_from_directory
 import requests
 from bs4 import BeautifulSoup
 from groq import Groq
@@ -445,6 +445,22 @@ def page_html(title, content):
 # =========================
 # 🧑‍💼 ADMIN
 # =========================
+# Página comercial pública de QuizGenix
+VIDRIERA_DIR = os.path.join(app.root_path, "vidriera")
+
+@app.route("/")
+def home():
+    return send_from_directory(VIDRIERA_DIR, "index.html")
+
+@app.route("/style.css")
+def vidriera_css():
+    return send_from_directory(VIDRIERA_DIR, "style.css")
+
+@app.route("/script.js")
+def vidriera_js():
+    return send_from_directory(VIDRIERA_DIR, "script.js")
+
+
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
     if request.method == "POST":
