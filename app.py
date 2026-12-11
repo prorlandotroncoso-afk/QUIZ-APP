@@ -1,14 +1,22 @@
-from flask import Flask, request, send_from_directory
+from flask import Flask, request, send_from_directory, jsonify
 import requests
 from bs4 import BeautifulSoup
 from groq import Groq
 import json
 from datetime import datetime
 import uuid
+import hashlib
 import os
 import html
+import time
+from urllib.parse import urlsplit
+from quiz_engine import generate, GenerationError
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
+# Caddy es el único proxy del servicio interno de DonWeb.
+if os.environ.get("QUIZGENIX_TRUST_PROXY") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1)
 
 # =========================
 # 🔑 API KEY SEGURA (desde Render)
@@ -18,12 +26,13 @@ api_key = os.environ.get("GROQ_API_KEY")
 if not api_key:
     raise ValueError("Falta la API KEY de Groq en Render")
 
-client = Groq(api_key=api_key)
+client = Groq(api_key=api_key, max_retries=0)
 
 # =========================
 # ⚙️ CONFIGURACIÓN
 # =========================
 MODEL_NAME = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+FALLBACK_MODEL = os.environ.get("GROQ_FALLBACK_MODEL") or None
 
 GOOGLE_SCRIPT_URL = os.environ.get(
     "GOOGLE_SCRIPT_URL",
@@ -419,6 +428,30 @@ BASE_STYLE = """
             font-size: 30px;
         }
     }
+    /* QuizGenix brand — shared across generator, quizzes and results */
+    :root { --bg-1:#f6f7fc; --bg-2:#f6f7fc; --glass:#fff; --glass-strong:#fff; --border:#e4e7f0; --text:#18243b; --muted:#56637a; --shadow:0 12px 35px #18243b0b; --radius:18px; --accent:#6343d9; --accent-hover:#5031ba; --success:#e9f8ef; --danger:#fff0f0; --warning:#fff5dc; }
+    body {background:#f6f7fc;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}
+    body::before,body::after {display:none;}
+    .glass {background:var(--glass);backdrop-filter:none;-webkit-backdrop-filter:none;}
+    .glass.result-card.correcta {background:var(--success);}
+    .glass.result-card.incorrecta {background:var(--danger);}
+    .glass.result-card.blanco {background:var(--warning);}
+    .eyebrow,.pill {background:#eeeaff;color:#6343d9;border:0;}
+    .question-card,.card,.hero {border:1px solid var(--border);}
+    input[type=text],input[type=email],textarea,select {background:#fff;border:1px solid var(--border);border-radius:10px;color:var(--text);width:100%;font:inherit;padding:12px;}
+    input:focus,textarea:focus,select:focus {outline:2px solid #a998ff;background:white;}
+    .btn {border-radius:12px;box-shadow:none;}
+    .btn:disabled {opacity:.6;cursor:wait;transform:none;}
+    .option {background:#fff;border:1px solid var(--border);}
+    .option:hover {background:#f8f6ff;border-color:var(--accent);}
+    .option input[type=radio] {accent-color:var(--accent);}
+    a {color:var(--accent);}
+    .created-link {background:#f6f7fc;border:1px solid var(--border);}
+    .qnav {background:white;border-bottom:1px solid var(--border);padding:15px max(18px,calc((100% - 920px)/2));display:flex;align-items:center;justify-content:space-between;gap:10px;}
+    .qbrand {display:flex;align-items:center;gap:8px;font-weight:850;font-size:23px;color:#18243b;letter-spacing:-1px;}
+    .qlogo {display:inline-grid;place-items:center;background:#6343d9;color:white;border-radius:10px;width:34px;height:34px;}
+    .help {font-size:13px;color:var(--muted);margin-top:6px;}
+    #generation-status {padding:14px;border-radius:10px;background:#eeeaff;color:#4932a2;margin-top:14px;}
 </style>
 """
 
@@ -434,6 +467,7 @@ def page_html(title, content):
         {BASE_STYLE}
     </head>
     <body>
+        <header class="qnav"><a class="qbrand" href="/"><span class="qlogo">Q</span>QuizGenix<span style="color:#6343d9">.</span></a><a href="/">Inicio</a></header>
         <main class="page-shell">
             {content}
         </main>
@@ -461,233 +495,166 @@ def vidriera_js():
     return send_from_directory(VIDRIERA_DIR, "script.js")
 
 
+def admin_error(message, status=400):
+    return page_html("QuizGenix — Generador", f"""
+        <section class="glass hero"><span class="eyebrow">Generador</span>
+        <h1>No se pudo crear la evaluación</h1><p class="subtitle">{html.escape(message)}</p>
+        <a href="/admin">← Volver al generador</a></section>"""), status
+
+
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
     if request.method == "POST":
-        content = request.form["content"].strip()
-        marca = request.form["marca"].strip()
-        modelo = request.form["modelo"].strip()
-
-        if content.startswith("http"):
+        content = request.form.get("content", "").strip()
+        legacy = "title" not in request.form
+        title = request.form.get("title", request.form.get("modelo", "")).strip()
+        category = request.form.get("category", "Automotor" if legacy else "General").strip()
+        # Existing Sheets contract remains unchanged. New quizzes map category/title to marca/modelo.
+        marca = request.form.get("marca", category).strip() if legacy else category
+        modelo = title
+        difficulty = request.form.get("difficulty", "Mixta")
+        language = request.form.get("language", "Español")
+        mode = request.form.get("mode", "multiple")
+        source = request.form.get("source", "url" if legacy and content.startswith("http") else "text")
+        instructions = request.form.get("instructions", "").strip()
+        try:
+            count = int(request.form.get("count", "15"))
+            version_total = int(request.form.get("version_total", "1"))
+            version_index = int(request.form.get("version_index", "1"))
+            if not 1 <= version_index <= version_total <= 4:
+                raise ValueError("Versiones inválidas")
+        except ValueError:
+            return admin_error("Cantidad de preguntas inválida.")
+        if (not title or len(title)>150 or not marca or len(marca)>100 or not content or len(content)>12000 or len(instructions)>1000
+            or count not in (5,10,15,20) or difficulty not in ("Básica","Intermedia","Avanzada","Mixta")
+            or language not in ("Español","Inglés") or mode not in ("multiple","vf","mixed") or source not in ("text","url","topic")):
+            return admin_error("Revisá los campos, la cantidad y los límites de caracteres.")
+        if version_total > 1:
+            modelo = f"{title} · Versión {version_index}"
+            instructions += f"\nVersión {version_index}: mantené cobertura y dificultad equivalentes; se permiten preguntas comunes entre versiones."
+        if source == "url":
+            # Legacy URL import remains restricted to the protected administrator.
+            # Reject internal destinations and validate every redirect before requesting it.
             try:
-                response = requests.get(content, timeout=15)
-                response.raise_for_status()
-                soup = BeautifulSoup(response.text, "html.parser")
-                text = soup.get_text(" ", strip=True)
-            except Exception as e:
-                error_content = f"""
-                <section class="glass hero">
-                    <span class="eyebrow">Error de lectura</span>
-                    <h1>No pude leer esa URL</h1>
-                    <p class="subtitle">{html.escape(str(e))}</p>
-                    <a href="/admin">← Volver al panel</a>
-                </section>
-                """
-                return page_html("Error", error_content)
+                import socket, ipaddress
+                from urllib.parse import urljoin
+                current = content
+                for _ in range(5):
+                    parsed = urlsplit(current)
+                    if parsed.scheme not in ("http","https") or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None,80,443):
+                        raise ValueError("URL inválida")
+                    addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+                    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                        raise ValueError("Destino no público")
+                    with requests.get(current, timeout=(5,10), allow_redirects=False, stream=True) as response:
+                        if response.is_redirect:
+                            current = urljoin(current, response.headers["Location"])
+                            continue
+                        response.raise_for_status()
+                        chunks = bytearray()
+                        for chunk in response.iter_content(8192):
+                            chunks.extend(chunk)
+                            if len(chunks)>1_000_000:
+                                raise ValueError("Página demasiado grande")
+                        text = BeautifulSoup(bytes(chunks), "html.parser").get_text(" ", strip=True)[:12000]
+                        break
+                else:
+                    raise ValueError("Demasiadas redirecciones")
+                if not text.strip():
+                    raise ValueError("Sin texto")
+            except Exception:
+                return admin_error("No pude leer esa URL pública. Pegá el texto directamente.")
         else:
             text = content
-        
-        # Generamos el quiz en 3 bloques de 5 preguntas.
-        # Esto reduce el tamaño de cada respuesta y evita que Qwen corte el JSON.
-        quiz = []
-        preguntas_previas = []
-
-        for bloque in range(3):
-            previas_texto = "\n".join(
-                f"- {q['pregunta']}" for q in preguntas_previas
-            ) if preguntas_previas else "Ninguna."
-
-            prompt = f"""
-Respondé EXCLUSIVAMENTE con JSON válido.
-No uses Markdown, títulos, comentarios ni texto fuera del JSON.
-
-Formato obligatorio:
-{{
-  "preguntas": [
-    {{
-      "pregunta": "texto",
-      "opciones": ["opción 1", "opción 2", "opción 3", "opción 4"],
-      "correcta": "texto exacto de una de las opciones"
-    }}
-  ]
-}}
-
-REGLAS:
-1. Generá EXACTAMENTE 5 preguntas nuevas usando ÚNICAMENTE el material proporcionado.
-2. Cada pregunta debe tener EXACTAMENTE 4 opciones.
-3. "correcta" debe coincidir EXACTAMENTE con una de las 4 opciones.
-4. No inventes datos, especificaciones, versiones, equipamiento ni combinaciones.
-5. No repitas ninguna pregunta de la lista de preguntas ya generadas.
-6. Distribuí las preguntas entre categorías distintas cuando el material lo permita.
-7. Priorizá información técnica disponible: motor, cilindrada, potencia, torque, transmisión, marchas, tracción, suspensión, dirección, frenos, consumo, tanque, velocidad, aceleración, dimensiones, baúl, seguridad, airbags, ADAS, tecnología, equipamiento, iluminación, confort y diseño.
-8. Usá datos numéricos relevantes cuando estén presentes.
-9. Si hay varias versiones/modelos, repartí las preguntas entre ellas y comparalas cuando el material lo permita.
-10. Las opciones incorrectas deben ser plausibles y basarse en información del material.
-11. Variá la dificultad entre conocimiento directo, diferenciación, comparación y conocimiento técnico.
-12. Antes de responder verificá: exactamente 5 preguntas, 4 opciones por pregunta, "correcta" incluida entre las opciones, sin repeticiones y sin información inventada.
-
-Preguntas ya generadas que NO debés repetir:
-{previas_texto}
-
-Material:
-{text[:4000]}
-"""
-
-            try:
-                response = client.chat.completions.create(
-                    model=MODEL_NAME,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0.1,
-                    max_tokens=1800,
-                    reasoning_effort="none",
-                    response_format={"type": "json_object"}
-                )
-            except Exception as e:
-                error_content = f"""
-                <section class="glass hero">
-                    <span class="eyebrow">Error de IA</span>
-                    <h1>No pude generar el bloque {bloque + 1} del quiz</h1>
-                    <p class="subtitle">{html.escape(str(e))}</p>
-                    <a href="/admin">← Volver al panel</a>
-                </section>
-                """
-                return page_html("Error de IA", error_content)
-
-            raw_output = response.choices[0].message.content.strip()
-
-            try:
-                bloque_data = json.loads(raw_output)
-                preguntas_bloque = bloque_data.get("preguntas", [])
-            except Exception:
-                safe_output = html.escape(raw_output)
-                error_content = f"""
-                <section class="glass hero">
-                    <span class="eyebrow">Error JSON</span>
-                    <h1>No pude interpretar el bloque {bloque + 1}</h1>
-                    <p class="subtitle">La IA no devolvió JSON válido. Volvé a generar la evaluación.</p>
-                </section>
-                <section class="glass card">
-                    <pre style="white-space:pre-wrap;overflow:auto;">{safe_output}</pre>
-                </section>
-                """
-                return page_html("Error JSON", error_content)
-
-            if not isinstance(preguntas_bloque, list) or len(preguntas_bloque) != 5:
-                error_content = f"""
-                <section class="glass hero">
-                    <span class="eyebrow">Validación</span>
-                    <h1>El bloque {bloque + 1} salió incompleto</h1>
-                    <p class="subtitle">Se generaron {len(preguntas_bloque) if isinstance(preguntas_bloque, list) else 0} preguntas en lugar de 5. Probá nuevamente.</p>
-                    <a href="/admin">← Volver al panel</a>
-                </section>
-                """
-                return page_html("Bloque incompleto", error_content)
-
-            for q in preguntas_bloque:
-                if (
-                    not isinstance(q, dict)
-                    or not q.get("pregunta")
-                    or not isinstance(q.get("opciones"), list)
-                    or len(q.get("opciones", [])) != 4
-                    or q.get("correcta") not in q.get("opciones", [])
-                ):
-                    error_content = f"""
-                    <section class="glass hero">
-                        <span class="eyebrow">Validación</span>
-                        <h1>Una pregunta del bloque {bloque + 1} salió con formato inválido</h1>
-                        <p class="subtitle">No se publicó el quiz para evitar errores. Volvé a generarlo.</p>
-                        <a href="/admin">← Volver al panel</a>
-                    </section>
-                    """
-                    return page_html("Quiz inválido", error_content)
-
-            quiz.extend(preguntas_bloque)
-            preguntas_previas.extend(preguntas_bloque)
-
-        # Validación final antes de crear el link compartible.
-        if len(quiz) != 15:
-            error_content = f"""
-            <section class="glass hero">
-                <span class="eyebrow">Validación final</span>
-                <h1>El quiz no salió completo</h1>
-                <p class="subtitle">Se generaron {len(quiz)} preguntas en lugar de 15. Probá nuevamente.</p>
-                <a href="/admin">← Volver al panel</a>
-            </section>
-            """
-            return page_html("Quiz incompleto", error_content)
-
-        quiz_id = str(uuid.uuid4())
-
+        started = time.monotonic()
         try:
-            requests.post(
-                GOOGLE_SCRIPT_URL,
-                json={
-                    "tipo": "quiz",
-                    "quiz_id": quiz_id,
-                    "marca": marca,
-                    "modelo": modelo,
-                    "quiz_json": json.dumps(quiz, ensure_ascii=False)
-                },
-                timeout=10
-            )
-        except Exception as e:
-            print("ERROR GUARDANDO QUIZ EN SHEETS:", e)
-
-        link = f"{request.url_root}quiz/{quiz_id}"
-
-        created_content = f"""
-        <section class="glass created-box">
-            <span class="eyebrow">Quiz listo</span>
-            <h1>Evaluación creada</h1>
-            <p class="subtitle">Tu evaluación de <b>{html.escape(marca)} {html.escape(modelo)}</b> ya está lista para compartir.</p>
-            <a class="created-link" href="{html.escape(link)}" target="_blank">{html.escape(link)}</a>
-            <p><a href="{html.escape(link)}" target="_blank">Abrir evaluación →</a></p>
-            <p><a href="/admin">Crear otra evaluación</a></p>
-        </section>
-        """
-        return page_html("Quiz creado", created_content)
-
-    admin_content = """
-    <section class="glass hero">
-        <span class="eyebrow">Quiz Generator</span>
-        <h1>Creá una evaluación en minutos</h1>
-        <p class="subtitle">
-            Pegá el contenido técnico del vehículo. La IA genera 15 preguntas
-            y deja el quiz listo para compartir.
-        </p>
-    </section>
-
-    <section class="glass card">
-        <form method="post">
-            <div class="form-grid">
-                <div class="field">
-                    <label>Marca</label>
-                    <input type="text" name="marca" placeholder="Ej. Peugeot" required>
-                </div>
-
-                <div class="field">
-                    <label>Modelo</label>
-                    <input type="text" name="modelo" placeholder="Ej. 2008 Allure" required>
-                </div>
-
-                <div class="field full">
-                    <label>Información para generar el quiz</label>
-                    <textarea
-                        name="content"
-                        placeholder="Pegá aquí el texto técnico..."
-                        required
-                    ></textarea>
-                </div>
-            </div>
-
-            <button class="btn" type="submit">Generar evaluación</button>
-        </form>
-    </section>
-
-    <p class="footer-note">La información del quiz se genera únicamente a partir del material ingresado.</p>
-    """
-
-    return page_html("Panel Admin - Quiz Generator", admin_content)
+            quiz_data = generate(client, MODEL_NAME, text, title, category, count, difficulty, language, mode, instructions, source, FALLBACK_MODEL)
+        except GenerationError as exc:
+            return admin_error(str(exc), 503)
+        app.logger.warning("QuizGenix: IA completada en %.2fs (%s preguntas)", time.monotonic()-started, len(quiz_data))
+        fingerprint = hashlib.sha256(json.dumps(sorted(" ".join(q["pregunta"].casefold().split()) for q in quiz_data), ensure_ascii=False).encode()).hexdigest()
+        if fingerprint in request.form.getlist("previous_fingerprint"):
+            return admin_error("La versión repite el conjunto de preguntas anterior. No se publicó.", 409)
+        quiz_id = str(uuid.uuid4())
+        started = time.monotonic()
+        try:
+            r = requests.post(GOOGLE_SCRIPT_URL, json={"tipo":"quiz", "quiz_id":quiz_id,"marca":marca,"modelo":modelo,"quiz_json":json.dumps(quiz_data,ensure_ascii=False)}, timeout=10)
+            r.raise_for_status()
+            check = requests.get(GOOGLE_SCRIPT_URL, params={"quiz_id":quiz_id}, timeout=10)
+            check.raise_for_status()
+            stored = check.json()
+            if stored.get("quiz") != quiz_data:
+                raise ValueError("No se verificó la evaluación")
+        except Exception:
+            app.logger.warning("QuizGenix: almacenamiento no confirmado")
+            return admin_error("Las preguntas fueron generadas, pero no se pudo confirmar su almacenamiento. No se publicó un enlace sin verificar.", 502)
+        app.logger.warning("QuizGenix: guardado verificado en %.2fs", time.monotonic()-started)
+        # Production host is fixed for the known public domain; local tests retain their own URL.
+        root = "https://quizgenix.com/" if request.host.split(":")[0] in ("quizgenix.com","www.quizgenix.com") else request.url_root
+        link = f"{root}quiz/{quiz_id}"
+        if request.form.get("batch_response") == "1":
+            return jsonify(link=link, title=modelo, count=len(quiz_data), fingerprint=fingerprint)
+        safe_link = html.escape(link, quote=True)
+        return page_html("Quiz creado", f"""
+        <section class="glass created-box"><span class="eyebrow">Quiz listo</span><h1>Evaluación creada</h1>
+        <p class="subtitle"><b>{html.escape(marca)} · {html.escape(modelo)}</b> · {len(quiz_data)} preguntas</p>
+        <a class="created-link" href="{safe_link}" target="_blank" rel="noopener">{safe_link}</a>
+        <p><a href="{safe_link}" target="_blank" rel="noopener">Abrir evaluación →</a></p><p><a href="/admin">Crear otra evaluación</a></p></section>""")
+    return page_html("QuizGenix — Generador", """
+    <section class="glass hero"><span class="eyebrow">QuizGenix Studio · Acceso privado</span><h1>Creá una evaluación</h1><p class="subtitle">Transformá cualquier material en preguntas. Elegí el formato, el idioma y la dificultad.</p></section>
+    <section class="glass card"><form method="post" id="generator"><div class="form-grid">
+    <div class="field"><label for="title">Título de la evaluación</label><input id="title" name="title" type="text" maxlength="150" required placeholder="Ej. Capacitación en atención al cliente"></div>
+    <div class="field"><label for="category">Categoría</label><select id="category" name="category"><option>General</option><option>Educación</option><option>Empresas</option><option>Idiomas</option><option>Automotor</option><option>Academias</option><option>Otra</option></select></div>
+    <div class="field full"><label for="source">Fuente</label><select id="source" name="source"><option value="text">Texto de referencia</option><option value="url">Página web pública</option><option value="topic">Tema libre</option></select></div>
+    <div class="field full"><label for="content">Material o tema</label><textarea id="content" name="content" maxlength="12000" required placeholder="Pegá el contenido que querés evaluar..."></textarea><p class="help" id="source-help">Hasta 12.000 caracteres. Revisá que el material contenga información suficiente.</p></div>
+    <div class="field"><label for="count">Cantidad de preguntas</label><select id="count" name="count"><option>5</option><option>10</option><option selected>15</option><option>20</option></select></div>
+    <div class="field"><label for="versions">Versiones independientes</label><select id="versions" name="versions"><option selected>1</option><option>2</option><option>3</option><option>4</option></select><p class="help">Cada versión tiene su propio enlace y se genera por separado.</p></div>
+    <div class="field"><label for="difficulty">Dificultad</label><select id="difficulty" name="difficulty"><option>Básica</option><option selected>Intermedia</option><option>Avanzada</option><option>Mixta</option></select></div>
+    <div class="field"><label for="mode">Tipo de preguntas</label><select id="mode" name="mode"><option value="multiple">Opción múltiple</option><option value="vf">Verdadero o falso</option><option value="mixed">Mixto (ambos)</option></select></div>
+    <div class="field"><label for="language">Idioma de las preguntas</label><select id="language" name="language"><option>Español</option><option>Inglés</option></select></div>
+    <div class="field full"><label for="instructions">Indicaciones adicionales (opcional)</label><textarea id="instructions" name="instructions" maxlength="1000" style="min-height:90px" placeholder="Ej. Priorizá casos prácticos..."></textarea></div>
+    </div><button class="btn" id="generate-btn" type="submit">✦ Generar evaluación con IA</button><div id="generation-status" role="status" hidden>Generando y verificando las preguntas. Si Groq alcanza su límite, intentaremos recuperar el bloque automáticamente. No recargues la página.</div></form></section>
+    <p class="footer-note">Versión 0.3.4 · Revisá las preguntas antes de compartirlas.</p>
+    <script>
+    const source = document.getElementById('source');
+    const material = document.getElementById('content');
+    source.addEventListener('change', () => {material.placeholder = {text:'Pegá el contenido que querés evaluar...',url:'https://ejemplo.com/material',topic:'Ej. Fotosíntesis y respiración celular'}[source.value];document.getElementById('source-help').textContent = source.value==='topic'?'La IA utilizará conocimientos generales. Revisá las preguntas antes de compartir.':'Hasta 12.000 caracteres de material.';});
+    const form = document.getElementById('generator');
+    form.addEventListener('submit', async (event)=>{
+        const total = Number(document.getElementById('versions').value);
+        const btn = document.getElementById('generate-btn');
+        const status = document.getElementById('generation-status');
+        btn.disabled=true; status.hidden=false;
+        if(total===1) return;
+        event.preventDefault();
+        const base = new FormData(form);
+        const results = document.createElement('section');
+        results.className='glass card';
+        const heading=document.createElement('h2'); heading.textContent='Enlaces de esta generación'; results.append(heading);
+        form.parentElement.after(results);
+        let success=0;
+        const fingerprints=[];
+        try {
+            for(let i=1;i<=total;i++) {
+                status.textContent=`Generando versión ${i} de ${total}. Conservá esta pestaña abierta.`;
+                const data=new FormData(); for(const [k,v] of base) data.append(k,v);
+                data.set('version_total',String(total)); data.set('version_index',String(i)); data.set('batch_response','1');
+                for(const fp of fingerprints) data.append('previous_fingerprint',fp);
+                const row=document.createElement('p'); row.textContent=`Versión ${i}: `; results.append(row);
+                try {
+                    const response=await fetch('/admin',{method:'POST',body:data,credentials:'same-origin'});
+                    if(!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const quiz=await response.json();
+                    const a=document.createElement('a'); a.href=quiz.link; a.textContent=quiz.link; a.target='_blank'; a.rel='noopener'; row.append(a);
+                    fingerprints.push(quiz.fingerprint);
+                    success++;
+                } catch(err) { row.append('No se confirmó la generación. '+err.message); }
+            }
+            status.textContent=`Proceso finalizado: ${success} de ${total} versiones confirmadas. Copiá los enlaces antes de salir.`;
+        } finally { btn.disabled=false; }
+    });
+    window.addEventListener('pageshow',()=>{document.getElementById('generate-btn').disabled=false;document.getElementById('generation-status').hidden=true;});
+    </script>""")
 
 
 # =========================
@@ -791,8 +758,8 @@ def quiz(quiz_id):
                 </div>
 
                 <div class="field full">
-                    <label>Equipo</label>
-                    <input type="text" name="equipo" placeholder="Ej. Ventas / Sucursal / Equipo" required>
+                    <label>Equipo / curso / grupo</label>
+                    <input type="text" name="equipo" placeholder="Ej. Ventas / 1° A / Grupo B" required>
                 </div>
             </div>
         </section>
