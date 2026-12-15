@@ -1,4 +1,6 @@
-from flask import Flask, request, send_from_directory, jsonify
+from flask import Flask, request, send_from_directory, jsonify, make_response
+import base64
+from report_engine import build_pdf, send_report
 import requests
 from bs4 import BeautifulSoup
 from groq import Groq
@@ -24,7 +26,7 @@ if os.environ.get("QUIZGENIX_TRUST_PROXY") == "1":
 api_key = os.environ.get("GROQ_API_KEY")
 
 if not api_key:
-    raise ValueError("Falta la API KEY de Groq en Render")
+    raise ValueError("Falta configurar GROQ_API_KEY")
 
 client = Groq(api_key=api_key, max_retries=0)
 
@@ -570,7 +572,8 @@ def admin():
         try:
             quiz_data = generate(client, MODEL_NAME, text, title, category, count, difficulty, language, mode, instructions, source, FALLBACK_MODEL)
         except GenerationError as exc:
-            return admin_error(str(exc), 503)
+            app.logger.warning("QuizGenix: generación fallida: %s", exc)
+            return admin_error("No pudimos crear la evaluación. Intentá nuevamente.", 503)
         app.logger.warning("QuizGenix: IA completada en %.2fs (%s preguntas)", time.monotonic()-started, len(quiz_data))
         fingerprint = hashlib.sha256(json.dumps(sorted(" ".join(q["pregunta"].casefold().split()) for q in quiz_data), ensure_ascii=False).encode()).hexdigest()
         if fingerprint in request.form.getlist("previous_fingerprint"):
@@ -613,8 +616,8 @@ def admin():
     <div class="field"><label for="mode">Tipo de preguntas</label><select id="mode" name="mode"><option value="multiple">Opción múltiple</option><option value="vf">Verdadero o falso</option><option value="mixed">Mixto (ambos)</option></select></div>
     <div class="field"><label for="language">Idioma de las preguntas</label><select id="language" name="language"><option>Español</option><option>Inglés</option></select></div>
     <div class="field full"><label for="instructions">Indicaciones adicionales (opcional)</label><textarea id="instructions" name="instructions" maxlength="1000" style="min-height:90px" placeholder="Ej. Priorizá casos prácticos..."></textarea></div>
-    </div><button class="btn" id="generate-btn" type="submit">✦ Generar evaluación con IA</button><div id="generation-status" role="status" hidden>Generando y verificando las preguntas. Si Groq alcanza su límite, intentaremos recuperar el bloque automáticamente. No recargues la página.</div></form></section>
-    <p class="footer-note">Versión 0.3.4 · Revisá las preguntas antes de compartirlas.</p>
+    </div><button class="btn" id="generate-btn" type="submit">✦ Generar evaluación con IA</button><div id="generation-status" role="status" hidden>Estamos preparando tu evaluación. Por favor, permanecé en esta página hasta que esté lista.</div></form></section>
+    <p class="footer-note">Revisá las preguntas antes de compartirlas.</p>
     <script>
     const source = document.getElementById('source');
     const material = document.getElementById('content');
@@ -636,7 +639,7 @@ def admin():
         const fingerprints=[];
         try {
             for(let i=1;i<=total;i++) {
-                status.textContent=`Generando versión ${i} de ${total}. Conservá esta pestaña abierta.`;
+                status.textContent=`Preparando evaluación ${i} de ${total}. Por favor, permanecé en esta página.`;
                 const data=new FormData(); for(const [k,v] of base) data.append(k,v);
                 data.set('version_total',String(total)); data.set('version_index',String(i)); data.set('batch_response','1');
                 for(const fp of fingerprints) data.append('previous_fingerprint',fp);
@@ -648,7 +651,7 @@ def admin():
                     const a=document.createElement('a'); a.href=quiz.link; a.textContent=quiz.link; a.target='_blank'; a.rel='noopener'; row.append(a);
                     fingerprints.push(quiz.fingerprint);
                     success++;
-                } catch(err) { row.append('No se confirmó la generación. '+err.message); }
+                } catch(err) { console.error('QuizGenix: error de generación', err); row.append('No pudimos crear esta evaluación. Intentá nuevamente.'); }
             }
             status.textContent=`Proceso finalizado: ${success} de ${total} versiones confirmadas. Copiá los enlaces antes de salir.`;
         } finally { btn.disabled=false; }
@@ -858,6 +861,7 @@ def submit():
 
     score = 0
     detalle = ""
+    report_answers = []
 
     for i, q in enumerate(quiz_data):
         respuesta_usuario = request.form.get(f"q{i}")
@@ -878,6 +882,7 @@ def submit():
             icono = "🔴"
             titulo_estado = "Incorrecta"
 
+        report_answers.append({"pregunta": str(q["pregunta"]), "respuesta": respuesta_usuario, "correcta": str(texto_correcto), "estado": estado})
         detalle += f"""
         <section class="glass result-card {estado}">
             <div class="question-number">{icono} Pregunta {i + 1} · {titulo_estado}</div>
@@ -911,6 +916,7 @@ def submit():
         "Fecha": datetime.now().strftime("%Y-%m-%d %H:%M")
     }
 
+    saved = False
     try:
         r = requests.post(
             GOOGLE_SCRIPT_URL,
@@ -930,10 +936,30 @@ def submit():
 
         print("GOOGLE STATUS:", r.status_code)
         print("GOOGLE RESPONSE:", r.text)
+        saved = r.ok and r.json().get("status") == "ok"
 
     except Exception as e:
         print("ERROR SHEETS:", e)
 
+    report_html = ""
+    try:
+        pdf = build_pdf(result_data, report_answers)
+        encoded = base64.b64encode(pdf).decode("ascii")
+        report_html = f'<a class="btn" download="QuizGenix-informe.pdf" href="data:application/pdf;base64,{encoded}">Descargar informe PDF</a>'
+        if saved:
+            try:
+                if send_report(result_data, pdf):
+                    app.logger.info("QuizGenix: correo aceptado por SMTP")
+                    report_html += '<p class="footer-note">Informe enviado al correo indicado (revisá también spam).</p>'
+                else:
+                    report_html += '<p class="footer-note">Tu informe está disponible para descargar.</p>'
+            except Exception as exc:
+                app.logger.warning("QuizGenix: error de correo (%s)", type(exc).__name__)
+                report_html += '<p class="footer-note">No se pudo enviar el correo. Podés descargar tu informe.</p>'
+    except Exception as exc:
+        app.logger.warning("QuizGenix: error de PDF (%s)", type(exc).__name__)
+        report_html = '<p class="footer-note">No se pudo generar el PDF. Tu resultado se muestra a continuación.</p>'
+    storage_message = "Resultado registrado" if saved else "No se pudo confirmar el guardado del resultado"
     summary_content = f"""
     <section class="glass hero">
         <span class="eyebrow">Resultado</span>
@@ -956,11 +982,14 @@ def submit():
         </div>
     </section>
 
+    {report_html}
     {detalle}
 
-    <p class="footer-note">Resultado registrado · {html.escape(result_data["Fecha"])}</p>
+    <p class="footer-note">{storage_message} · {html.escape(result_data["Fecha"])}</p>
     """
-    return page_html("Resultado del examen", summary_content)
+    response = make_response(page_html("Resultado del examen", summary_content))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 # =========================
 # 🚀 START
